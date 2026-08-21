@@ -4,8 +4,6 @@ This module provides an alternating/block coordinate descent optimization scheme
 that exploits the structure of an LVM for faster convergence.
 """
 
-from __future__ import annotations
-
 __all__ = [
     "IterativeOptimizationResult",
     "ParameterBlock",

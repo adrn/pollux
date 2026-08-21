@@ -18,8 +18,6 @@ References
 Ness, M., Hogg, D. W. et al. 2015
 """
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 
 import jax
