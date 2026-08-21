@@ -15,7 +15,7 @@ import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -31,15 +31,13 @@ from .._priors import prior_term
 from ..data import PolluxData
 from ..data.data import warn_if_unprocessed
 from ..exceptions import PolluxLinearizationWarning
+from .lvm import LVM
 from .transforms import (
     AbstractTransform,
     AffineTransform,
     LinearTransform,
     TransformSequence,
 )
-
-if TYPE_CHECKING:
-    from .lvm import LVM
 
 
 @dataclass

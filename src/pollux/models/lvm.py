@@ -23,7 +23,6 @@ from ..typing import (
     PackedParamsT,
     UnpackedParamsT,
 )
-from .iterative import _inverse_variance, _participating_outputs, optimize_iterative
 from .transforms import AbstractSingleTransform, NoOpTransform, TransformSequence
 
 if TYPE_CHECKING:
@@ -689,6 +688,8 @@ class LVM(eqx.Module):
         the objective is exactly quadratic and these are the exact posterior widths
         rather than an approximation.
         """
+        from .iterative import _inverse_variance, _participating_outputs
+
         latents = _latents_from_pars(pars, latents)
 
         if isinstance(names, str):
@@ -1093,6 +1094,8 @@ class LVM(eqx.Module):
         pollux.models.optimize_iterative : the underlying function.
         pollux.models.ParameterBlock : per-block optimizer, step size and step count.
         """
+        from .iterative import optimize_iterative
+
         return optimize_iterative(
             model=self,
             data=data,
