@@ -225,6 +225,9 @@ tutorial_sections = {
     "The Cannon": [
         "tutorials/Cannon-getting-started-apogee.ipynb",
     ],
+    "The Generalized Cannon": [
+        "tutorials/GenCannon-extra-latents.ipynb",
+    ],
 }
 tutorial_files = [fn for group in tutorial_sections.values() for fn in group]
 
