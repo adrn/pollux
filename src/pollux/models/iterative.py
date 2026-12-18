@@ -33,6 +33,7 @@ from .._priors import prior_term
 from ..data import PolluxData
 from ..data.data import warn_if_unprocessed
 from ..exceptions import PolluxLinearizationWarning
+from ._likelihood import apply_precision, neg_log_likelihood, weight_operator
 from .transforms import (
     AbstractTransform,
     AffineTransform,
@@ -395,6 +396,10 @@ def _latents_from_data(model: LVM, data: PolluxData) -> jax.Array | None:
             continue
 
         if passthrough.shape == probe.shape and jnp.allclose(passthrough, probe):
+            mask = data[name].mask
+            if mask is not None and not jnp.all(mask):
+                # Masked objects have placeholder values, not observed latents
+                continue
             observed = data[name].data
             if jnp.all(jnp.isfinite(observed)):
                 return observed
@@ -405,33 +410,20 @@ def _latents_from_data(model: LVM, data: PolluxData) -> jax.Array | None:
 def _inverse_variance(
     model: LVM, data: PolluxData, output_name: str, params: dict[str, Any]
 ) -> jax.Array:
-    """Inverse-variance weights for an output, as the *model* sees them.
+    """Inverse-variance weights for an output with per-element errors.
 
-    The err_transform is part of the model -- intrinsic scatter added in quadrature,
-    a scale factor on reported uncertainties -- so the weights have to come through
-    it rather than from the raw error column. Weighting by the raw errors while
-    another block fits the scatter would leave the two blocks minimizing different
-    objectives, and block coordinate descent only converges when they share one.
-
-    Falls back to ones where no uncertainties were given at all.
+    A shorthand for ``weight_operator(...).ivar``: see
+    :func:`~pollux.models._likelihood.weight_operator`, which also handles outputs with
+    a full covariance per object, and which every solve and loss uses.
     """
-    output_data = data[output_name]
-    err_pars = params.get(output_name, {}).get("err", {})
-    err_transform = model.outputs[output_name].err_transform
-    try:
-        err = (
-            err_transform.apply(output_data.err, **err_pars)
-            if isinstance(err_pars, dict)
-            else err_transform.apply(output_data.err, *err_pars)
+    op = weight_operator(model, data, output_name, params)
+    if op.ivar is None:
+        msg = (
+            f"Output '{output_name}' has a full covariance per object, so it has no "
+            "elementwise inverse variance. Use weight_operator instead."
         )
-    except RuntimeError:
-        # The err parameters are not available yet -- e.g. initial_params supplied
-        # without them -- so the reported uncertainties are the best guess to hand
-        err = output_data.err
-
-    if jnp.all(err <= 0):
-        return jnp.ones_like(output_data.data)
-    return 1.0 / err**2
+        raise ValueError(msg)
+    return op.ivar
 
 
 def _broadcast_prior(
@@ -541,17 +533,22 @@ def _solve_latents_least_squares(
 
     for output_name, (c, jvp, vjpT) in linearized.items():
         output_data = data[output_name]
-        w = _inverse_variance(model, data, output_name, current_params)
+        # W is the precision: elementwise 1/err^2, or a per-object Σ^-1 applied by
+        # Cholesky solves (never formed). Masked objects get zero weight, so they
+        # contribute nothing to either side.
+        op = weight_operator(model, data, output_name, current_params)
 
         # J^T W (y - c), one VJP
-        AtWy = AtWy + vjpT(w * (output_data.data - c))[0]
+        AtWy = AtWy + vjpT(apply_precision(op, output_data.data - c))[0]
 
         # J^T W J column by column: push a basis vector through J, weight it, pull it
         # back. Column k costs one JVP and one VJP, and no (n, output_size, latent_size)
         # intermediate is built.
         AtWA = AtWA + jnp.stack(
             [
-                vjpT(w * jvp(jnp.broadcast_to(e, (n_data, latent_size))))[0]
+                vjpT(
+                    apply_precision(op, jvp(jnp.broadcast_to(e, (n_data, latent_size))))
+                )[0]
                 for e in jnp.eye(latent_size)
             ],
             axis=-1,
@@ -658,7 +655,15 @@ def _solve_output_params_least_squares(
         raise ValueError(msg)
 
     output_data = data[output_name]
+    if output_data.is_mvn:
+        msg = (
+            f"Output '{output_name}' has a full covariance per object, which couples "
+            "its dimensions, so its parameters cannot be solved one output dimension "
+            "at a time. Optimize this output with an SVI block instead."
+        )
+        raise ValueError(msg)
     y = output_data.data  # (n_data, output_size)
+    # Masked objects have zero weight here, so they drop out of the solve
     output_ivar = _inverse_variance(model, data, output_name, params)
     output_size = y.shape[1]
 
@@ -864,6 +869,10 @@ def _least_squares_blocker(
         output_name, _, param_type = spec.partition(":")
         if param_type == "err":
             return f"'{spec}' is an error transform, which has no closed-form solve"
+        if output_name in data and data[output_name].is_mvn:
+            # The solve is one independent system per output dimension, which is only
+            # valid when the dimensions' errors are independent
+            return f"output '{output_name}' has a full covariance"
         if _split_param_layer(model.outputs[output_name].data_transform) is None:
             return (
                 f"output '{output_name}' does not end in a linear layer holding all "
@@ -1541,8 +1550,9 @@ def _compute_loss(
         # Gaussian negative log likelihood. The normalization is only constant
         # when the variance is; with an err_transform fitting the scatter, dropping
         # it would let the loss fall without bound as the modelled scatter grows.
-        ivar = _inverse_variance(model, data, output_name, params)
-        chi2 = (pred - obs) ** 2 * ivar
-        total_loss = float(total_loss) + float(0.5 * jnp.sum(chi2 - jnp.log(ivar)))
+        # For a full covariance this is 0.5 Σ_i [r_iᵀ Σ_i⁻¹ r_i + log det Σ_i], and
+        # masked objects are left out.
+        op = weight_operator(model, data, output_name, params)
+        total_loss = float(total_loss) + float(neg_log_likelihood(op, pred - obs))
 
     return total_loss - _log_prior(model, data, params, latents_prior)

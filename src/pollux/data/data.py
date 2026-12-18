@@ -4,6 +4,8 @@ import warnings
 from typing import TYPE_CHECKING, Any, Union
 
 import equinox as eqx
+import jax
+import jax.core
 import jax.numpy as jnp
 from jax.typing import ArrayLike
 from xmmutablemap import ImmutableMap
@@ -22,17 +24,48 @@ class OutputData(eqx.Module):
     output data type (e.g., spectral fluxes should be a separate instance from stellar
     labels).
 
+    The uncertainties are given in one of two ways. ``err`` holds independent Gaussian
+    errors, one per element: the likelihood is then a product of univariate normals.
+    ``cov`` or ``cov_tril`` instead hold a full covariance matrix per object, for data
+    whose errors are correlated across dimensions: the likelihood is then a
+    multivariate normal per object. The two are mutually exclusive, and the model's
+    error transform for this output has to match (see
+    :class:`~pollux.models.transforms.CovScatterTransform`).
+
     Parameters
     ----------
     data : array-like
-        The output data.
+        The output data, shape ``(N, D)``.
     err : array-like, optional
-        The uncertainties (errors) of the output data.
+        The uncertainties (errors) of the output data, broadcastable to the shape of
+        ``data``. Cannot be combined with ``cov`` or ``cov_tril``.
     preprocessor : AbstractPreprocessor, optional
         A preprocessor to apply to the data. For example, this might recenter the data
         on the mean and scale to unit variance (using the ``NormalizePreprocessor``).
         Use the ``.processed`` attribute to check if an instance has already been
         preprocessed.
+    processed : bool, optional
+        Whether the data are already preprocessed.
+    cov : array-like, optional
+        Per-object covariance matrices, shape ``(N, D, D)``, symmetric positive
+        definite. They are factorized once here, and only the lower Cholesky factor is
+        stored (as ``cov_tril``). Factoring fails for a matrix that is not quite
+        positive definite -- see :func:`~pollux.data.regularize_covariance`.
+    cov_tril : array-like, optional
+        Lower Cholesky factors of the per-object covariances, shape ``(N, D, D)``, for
+        callers that already have them. Mutually exclusive with ``cov``.
+    mask : array-like, optional
+        Boolean, shape ``(N,)``: whether each object has data for this output. Masked
+        objects (``False``) contribute nothing at all to the fit -- not to the
+        likelihood, its gradients, the normal equations, or the curvature -- so their
+        values may be anything, ``nan`` included. They are replaced here by harmless
+        placeholders (zero data, unit errors, identity covariance), which is what keeps
+        a ``nan`` from leaking into a gradient. For an output with per-element errors
+        the mask may also be ``(N, D)``, masking individual elements.
+    check_symmetric : bool, optional
+        Check that ``cov`` is symmetric before factoring it (default True). The
+        Cholesky factorization reads only the lower triangle, so an asymmetric input
+        would otherwise be used silently.
 
     Examples
     --------
@@ -77,30 +110,122 @@ class OutputData(eqx.Module):
     >>> assert jnp.allclose(jnp.mean(processed_data.data, axis=0), 0.0, atol=1e-5)
     >>> assert jnp.allclose(jnp.std(processed_data.data, axis=0), 1.0, atol=1e-5)
 
+    Correlated errors are given as one covariance matrix per object. Here the second
+    object has no data for this output, so it is masked, and its garbage values are
+    never used:
+
+    >>> data = jnp.array([[1.0, 2.0], [jnp.nan, jnp.nan]])
+    >>> cov = jnp.array([[[1.0, 0.9], [0.9, 1.0]], jnp.full((2, 2), jnp.nan)])
+    >>> xp = OutputData(data, cov=cov, mask=jnp.array([True, False]))
+    >>> xp.is_mvn
+    True
+    >>> xp.cov_tril[1].tolist()
+    [[1.0, 0.0], [0.0, 1.0]]
+
     """
 
+    # The defaults are never used by __init__; they are here so that the repr leaves
+    # out whatever an instance does not carry.
     data: BatchedDataT = eqx.field(converter=jnp.atleast_2d)
     err: BatchedDataT = eqx.field(
         default_factory=lambda: jnp.array(0.0), converter=jnp.asarray
     )
-    preprocessor: AbstractPreprocessor | None = eqx.field(default=None)
-    processed: bool = eqx.field(default=False)
+    preprocessor: AbstractPreprocessor | None = None
+    processed: bool = False
+    cov_tril: jax.Array | None = None
+    mask: jax.Array | None = None
 
-    def __post_init__(self) -> None:
-        """Validate the input data."""
-        msg = (
-            "Data and error arrays must have the same shape, or error array must "
-            "be broadcastable to the shape of the input data."
-        )
-        try:
-            is_broadcastable = (
-                jnp.broadcast_shapes(self.err.shape, self.data.shape) == self.data.shape
-            )
-        except Exception as e:
-            raise ValueError(msg) from e
+    def __init__(
+        self,
+        data: ArrayLike,
+        err: ArrayLike | None = None,
+        preprocessor: AbstractPreprocessor | None = None,
+        processed: bool = False,
+        *,
+        cov: ArrayLike | None = None,
+        cov_tril: ArrayLike | None = None,
+        mask: ArrayLike | None = None,
+        check_symmetric: bool = True,
+    ) -> None:
+        data = jnp.atleast_2d(jnp.asarray(data))
+        n_obj, size = data.shape[0], data.shape[-1]
 
-        if not is_broadcastable:
+        if cov is not None and cov_tril is not None:
+            msg = "Pass cov or cov_tril, not both: they describe the same covariance."
             raise ValueError(msg)
+        has_cov = cov is not None or cov_tril is not None
+        if has_cov and err is not None:
+            msg = (
+                "Pass err (independent per-element errors) or cov / cov_tril (a full "
+                "covariance per object), not both."
+            )
+            raise ValueError(msg)
+
+        err_arr = jnp.asarray(0.0 if err is None else err)
+        _check_err_shape(err_arr, data)
+
+        mask_arr = None if mask is None else _validate_mask(mask, data, has_cov)
+
+        tril = None
+        if has_cov:
+            matrix = jnp.asarray(cov if cov is not None else cov_tril)
+            _check_cov_shape(
+                matrix, n_obj, size, "cov" if cov is not None else "cov_tril"
+            )
+            if mask_arr is not None:
+                # Before factoring, so a garbage matrix never reaches the Cholesky
+                eye = jnp.eye(size, dtype=matrix.dtype)
+                matrix = jnp.where(mask_arr[:, None, None], matrix, eye)
+            if cov is not None:
+                if check_symmetric:
+                    _check_symmetric(matrix)
+                tril = jnp.linalg.cholesky(matrix)
+                _check_factorized(tril, "cov")
+            else:
+                tril = matrix
+                _check_factorized(tril, "cov_tril")
+
+        if mask_arr is not None:
+            row = mask_arr[:, None] if mask_arr.ndim == 1 else mask_arr
+            data = jnp.where(row, data, 0.0)
+            if err_arr.ndim == 2 and err_arr.shape[0] == n_obj:
+                err_arr = jnp.where(row, err_arr, 1.0)
+
+        self.data = data
+        self.err = err_arr
+        self.preprocessor = preprocessor
+        self.processed = processed
+        self.cov_tril = tril
+        self.mask = mask_arr
+
+    @property
+    def is_mvn(self) -> bool:
+        """Whether this output carries a full covariance per object."""
+        return self.cov_tril is not None
+
+    @property
+    def cov(self) -> jax.Array | None:
+        """The per-object covariance matrices, rebuilt from ``cov_tril``.
+
+        This allocates a new ``(N, D, D)`` array on every access; the fit itself only
+        ever uses the Cholesky factor.
+        """
+        if self.cov_tril is None:
+            return None
+        return self.cov_tril @ jnp.swapaxes(self.cov_tril, -1, -2)
+
+    def _replace(self, **changes: Any) -> "OutputData":
+        """A copy with some fields replaced, re-validated through ``__init__``."""
+        fields: dict[str, Any] = {
+            "data": self.data,
+            "err": None if self.is_mvn else self.err,
+            "preprocessor": self.preprocessor,
+            "processed": self.processed,
+            "cov_tril": self.cov_tril,
+            "mask": self.mask,
+        }
+        fields.update(changes)
+        return OutputData(**fields)
 
     def preprocess(self) -> "OutputData":
         """Preprocess the data using the preprocessor."""
@@ -108,12 +233,16 @@ class OutputData(eqx.Module):
             return self
 
         if self.preprocessor is None:
-            return OutputData(data=self.data, err=self.err, processed=True)
+            return self._replace(preprocessor=None, processed=True)
 
-        return OutputData(
+        return self._replace(
             data=self.preprocessor.transform(self.data),
-            err=self.preprocessor.transform_err(self.err),
-            preprocessor=self.preprocessor,
+            err=None if self.is_mvn else self.preprocessor.transform_err(self.err),
+            cov_tril=(
+                self.preprocessor.transform_cov_tril(self.cov_tril)
+                if self.cov_tril is not None
+                else None
+            ),
             processed=True,
         )
 
@@ -138,11 +267,18 @@ class OutputData(eqx.Module):
             raise ValueError(msg)
 
         if self.preprocessor is None:
-            return OutputData(data=data.data, err=data.err, processed=False)
+            return data._replace(preprocessor=None, processed=False)
 
-        return OutputData(
+        return data._replace(
             data=self.preprocessor.inverse_transform(data.data),
-            err=self.preprocessor.inverse_transform_err(data.err),
+            err=None
+            if data.is_mvn
+            else self.preprocessor.inverse_transform_err(data.err),
+            cov_tril=(
+                self.preprocessor.inverse_transform_cov_tril(data.cov_tril)
+                if data.cov_tril is not None
+                else None
+            ),
             preprocessor=self.preprocessor,
             processed=False,
         )
@@ -152,6 +288,9 @@ class OutputData(eqx.Module):
 
     def __getitem__(self, key: int | slice | ArrayLike) -> "OutputData":
         """Get a slice of the data. This preserves the preprocessor instance.
+
+        The errors, covariances, and mask are sliced along the same (first) axis, so
+        they stay aligned with the data.
 
         Parameters
         ----------
@@ -163,16 +302,115 @@ class OutputData(eqx.Module):
         OutputData
             A new OutputData instance with the sliced data
         """
+        if isinstance(key, int):
+            # Keep the object axis, which every array here is indexed along
+            key = slice(key, key + 1 or None)
+
         if self.err.shape != self.data.shape:
             err = jnp.broadcast_to(self.err, self.data.shape)
         else:
             err = self.err
         return OutputData(
             data=self.data[key],
-            err=err[key],
+            err=None if self.is_mvn else err[key],
             preprocessor=self.preprocessor,
             processed=self.processed,
+            cov_tril=None if self.cov_tril is None else self.cov_tril[key],
+            mask=None if self.mask is None else self.mask[key],
         )
+
+
+def _is_concrete(x: jax.Array) -> bool:
+    """Whether an array has values to inspect, as opposed to being traced under jit."""
+    return not isinstance(x, jax.core.Tracer)
+
+
+def _check_err_shape(err: jax.Array, data: jax.Array) -> None:
+    msg = (
+        "Data and error arrays must have the same shape, or error array must "
+        "be broadcastable to the shape of the input data."
+    )
+    try:
+        is_broadcastable = jnp.broadcast_shapes(err.shape, data.shape) == data.shape
+    except Exception as e:
+        raise ValueError(msg) from e
+    if not is_broadcastable:
+        raise ValueError(msg)
+
+
+def _validate_mask(mask: ArrayLike, data: jax.Array, has_cov: bool) -> jax.Array:
+    mask_arr = jnp.asarray(mask)
+    if mask_arr.dtype != jnp.bool_:
+        msg = f"mask must be boolean, got dtype {mask_arr.dtype}"
+        raise TypeError(msg)
+    allowed = [(data.shape[0],)]
+    if not has_cov:
+        allowed.append(data.shape)
+    if mask_arr.shape not in allowed:
+        what = "(N,)" if has_cov else "(N,) or (N, D)"
+        msg = (
+            f"mask must have shape {what} = {' or '.join(map(str, allowed))}, got "
+            f"{mask_arr.shape}."
+        )
+        if has_cov and mask_arr.shape == data.shape:
+            msg += (
+                " An output with a full covariance can only be masked per object: "
+                "dropping single elements would mean marginalizing the covariance."
+            )
+        raise ValueError(msg)
+    return mask_arr
+
+
+def _check_cov_shape(matrix: jax.Array, n_obj: int, size: int, name: str) -> None:
+    if matrix.ndim != 3 or matrix.shape[-1] != matrix.shape[-2]:
+        msg = (
+            f"{name} must be a stack of square matrices with shape (N, D, D), got "
+            f"{matrix.shape}."
+        )
+        raise ValueError(msg)
+    if matrix.shape != (n_obj, size, size):
+        msg = (
+            f"{name} has shape {matrix.shape}, but the data have shape "
+            f"({n_obj}, {size}), so it must be ({n_obj}, {size}, {size})."
+        )
+        raise ValueError(msg)
+
+
+def _check_symmetric(cov: jax.Array) -> None:
+    if not _is_concrete(cov):
+        return
+    scale = jnp.max(jnp.abs(cov))
+    asym = jnp.max(jnp.abs(cov - jnp.swapaxes(cov, -1, -2)))
+    tol = 1e3 * jnp.finfo(cov.dtype).eps * scale
+    if asym > tol:
+        msg = (
+            f"cov is not symmetric (largest |cov - cov^T| = {float(asym):.3g}). "
+            "Symmetrize it first, or pass check_symmetric=False to factor its lower "
+            "triangle as is."
+        )
+        raise ValueError(msg)
+
+
+def _check_factorized(tril: jax.Array, name: str) -> None:
+    if not _is_concrete(tril):
+        return
+    diag = jnp.diagonal(tril, axis1=-2, axis2=-1)
+    bad = ~jnp.all(jnp.isfinite(tril), axis=(-2, -1)) | jnp.any(diag <= 0, axis=-1)
+    n_bad = int(jnp.sum(bad))
+    if n_bad:
+        (idx,) = jnp.nonzero(bad)
+        shown = idx[:10].tolist()
+        msg = (
+            f"{n_bad} object(s) have a {name} that is not positive definite (or "
+            f"contains non-finite values), e.g. at indices {shown}. "
+        )
+        if name == "cov":
+            msg += (
+                "Covariances built from rounded correlations can have tiny negative "
+                "eigenvalues: see pollux.data.regularize_covariance. "
+            )
+        msg += "Objects with no data for this output should be masked instead."
+        raise ValueError(msg)
 
 
 class PolluxData(ImmutableMap[str, OutputData]):

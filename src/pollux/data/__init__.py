@@ -1,3 +1,4 @@
+from .covariance import covariance_from_correlations, regularize_covariance
 from .data import OutputData, PolluxData
 from .preprocessor import (
     AbstractPreprocessor,
@@ -9,4 +10,6 @@ __all__ = [
     "OutputData",
     "PolluxData",
     "ShiftScalePreprocessor",
+    "covariance_from_correlations",
+    "regularize_covariance",
 ]

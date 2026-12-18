@@ -46,6 +46,44 @@ class AbstractPreprocessor(eqx.Module):
     def inverse_transform_err(self, X_err: BatchedDataT) -> BatchedDataT:
         """Apply inverse preprocessing transform to the input data uncertainties."""
 
+    # Covariances. These are not abstract, so that a preprocessor written before
+    # covariances existed keeps working on diagonal outputs; it only fails if handed a
+    # covariance. A preprocessor that is the linear map ``x -> A (x - loc)`` transforms
+    # a covariance as ``A Σ A^T``. That covers maps that mix dimensions, so the
+    # interface is phrased in full matrices; an elementwise map can also override the
+    # Cholesky-factor versions with something cheaper, as ShiftScalePreprocessor does.
+
+    def transform_cov(self, cov: jax.Array) -> jax.Array:
+        """Apply the preprocessing transform to covariance matrices ``(N, D, D)``."""
+        msg = (
+            f"{type(self).__name__} does not implement transform_cov, so it cannot "
+            "preprocess an output with per-object covariances."
+        )
+        raise NotImplementedError(msg)
+
+    def inverse_transform_cov(self, cov: jax.Array) -> jax.Array:
+        """Undo the preprocessing transform on covariance matrices ``(N, D, D)``."""
+        msg = (
+            f"{type(self).__name__} does not implement inverse_transform_cov, so it "
+            "cannot unprocess an output with per-object covariances."
+        )
+        raise NotImplementedError(msg)
+
+    def transform_cov_tril(self, cov_tril: jax.Array) -> jax.Array:
+        """Apply the preprocessing transform to lower Cholesky factors ``(N, D, D)``.
+
+        The default goes through the full covariance and refactorizes, which is right
+        for any linear preprocessing. Override it when the transformed factor has a
+        closed form.
+        """
+        cov = cov_tril @ jnp.swapaxes(cov_tril, -1, -2)
+        return jnp.linalg.cholesky(self.transform_cov(cov))
+
+    def inverse_transform_cov_tril(self, cov_tril: jax.Array) -> jax.Array:
+        """Undo the preprocessing transform on lower Cholesky factors ``(N, D, D)``."""
+        cov = cov_tril @ jnp.swapaxes(cov_tril, -1, -2)
+        return jnp.linalg.cholesky(self.inverse_transform_cov(cov))
+
 
 class ShiftScalePreprocessor(AbstractPreprocessor):
     """Shift and then scale the data.
@@ -163,3 +201,29 @@ class ShiftScalePreprocessor(AbstractPreprocessor):
     def inverse_transform_err(self, X_err: BatchedDataT) -> BatchedDataT:
         """Apply inverse preprocessing transform to the input data uncertainties."""
         return X_err * self.scale
+
+    def _scale_column(self) -> jax.Array:
+        """The scale as a column, so it multiplies the rows of a ``(D, D)`` matrix."""
+        return jnp.atleast_1d(self.scale)[..., :, None]
+
+    def transform_cov(self, cov: jax.Array) -> jax.Array:
+        """Apply the preprocessing transform to covariances: ``S^-1 Σ S^-1``."""
+        col = self._scale_column()
+        return cov / col / jnp.swapaxes(col, -1, -2)
+
+    def inverse_transform_cov(self, cov: jax.Array) -> jax.Array:
+        """Undo the preprocessing transform on covariances: ``S Σ S``."""
+        col = self._scale_column()
+        return cov * col * jnp.swapaxes(col, -1, -2)
+
+    def transform_cov_tril(self, cov_tril: jax.Array) -> jax.Array:
+        """Apply the preprocessing transform to Cholesky factors: ``S^-1 L``.
+
+        Scaling the rows of a lower-triangular matrix by positive numbers leaves it
+        lower-triangular, so no refactorization is needed.
+        """
+        return cov_tril / self._scale_column()
+
+    def inverse_transform_cov_tril(self, cov_tril: jax.Array) -> jax.Array:
+        """Undo the preprocessing transform on Cholesky factors: ``S L``."""
+        return cov_tril * self._scale_column()

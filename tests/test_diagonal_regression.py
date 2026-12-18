@@ -82,7 +82,9 @@ def test_optimize_pinned(fit_inputs):
         data, num_steps=200, rng_key=jax.random.PRNGKey(1), progress=False
     )
     np.testing.assert_allclose(
-        svi.losses[jnp.array([0, -1])], [15310.004781556749, 12640.221745957726], rtol=1e-9
+        svi.losses[jnp.array([0, -1])],
+        [15310.004781556749, 12640.221745957726],
+        rtol=1e-9,
     )
     np.testing.assert_allclose(
         pars["flux"]["data"]["A"][:2],
