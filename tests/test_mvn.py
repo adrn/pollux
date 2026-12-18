@@ -1088,3 +1088,79 @@ class TestPRReviewFixes:
         prior = t.get_expanded_priors(latent_size=3)["C"]
         assert prior.batch_shape == (5,)
         assert prior.event_shape == (2,)
+
+
+class TestPRReviewFixesRound2:
+    """Regressions for the second review of PR #74."""
+
+    @staticmethod
+    def _partially_masked_problem():
+        # Two latents; "one" sees a single direction of them, "xp" sees both but is
+        # masked for object 3. Object 3's system is then rank 1 under a flat prior.
+        rng = np.random.default_rng(1)
+        N, K, D = 8, 2, 3
+        model = plx.LVM(latent_size=K)
+        model.register_output("one", LinearTransform(output_size=1))
+        model.register_output("xp", LinearTransform(output_size=D))
+        mask = np.arange(N) != 3
+        data = PolluxData(
+            one=OutputData(rng.normal(size=(N, 1)), err=np.full((N, 1), 0.1)),
+            xp=OutputData(
+                rng.normal(size=(N, D)), cov=correlated_covs(rng, N, D), mask=mask
+            ),
+        )
+        params = {
+            "latents": jnp.asarray(rng.normal(size=(N, K))),
+            "one": {"data": {"A": jnp.array([[1.0, 0.0]])}, "err": {}},
+            "xp": {"data": {"A": jnp.asarray(rng.normal(size=(D, K)))}, "err": {}},
+        }
+        return model, data, params
+
+    def test_partially_masked_object_under_flat_prior(self):
+        model, data, params = self._partially_masked_problem()
+        start = params["latents"]
+        res = model.optimize_iterative(
+            data,
+            blocks=["latents"],
+            initial_params=params,
+            latents_prior=False,
+            max_cycles=2,
+            progress=False,
+        )
+        z = res.params["latents"]
+        assert jnp.all(jnp.isfinite(z))
+        # The direction "one" sees is fitted exactly; the other is left alone
+        np.testing.assert_allclose(z[3, 0], data["one"].data[3, 0], rtol=1e-8)
+        np.testing.assert_allclose(z[3, 1], start[3, 1], rtol=1e-12)
+
+    def test_singular_hessian_gives_nan_uncertainty(self):
+        model, data, params = self._partially_masked_problem()
+        for covariance in (False, True):
+            unc = model.latent_uncertainties(
+                data, params, latents_prior=False, covariance=covariance
+            )
+            assert jnp.all(jnp.isnan(unc[3]))
+            others = np.delete(np.asarray(unc), 3, axis=0)
+            assert np.all(np.isfinite(others))
+
+    def test_unchecked_cov_uses_lower_triangle(self):
+        # With the check off, only the lower triangle is read (no averaging with
+        # the upper one)
+        lower = np.array([[[4.0, 0.0], [2.0, 3.0]]])
+        out = OutputData(
+            np.zeros((1, 2)),
+            cov=lower + np.array([[[0, 5.0], [0, 0]]]),
+            check_symmetric=False,
+        )
+        np.testing.assert_allclose(out.cov[0], [[4.0, 2.0], [2.0, 3.0]])
+
+    def test_traced_integer_index(self):
+        rng = np.random.default_rng(2)
+        out = OutputData(rng.normal(size=(5, 3)), cov=correlated_covs(rng, 5, 3))
+        picked = jax.jit(lambda i: out[i].cov_tril)(jnp.asarray(2))
+        np.testing.assert_allclose(picked, out.cov_tril[2:3])
+
+    def test_symmetry_check_is_per_object(self):
+        cov = np.stack([1e8 * np.eye(2), np.array([[1.0, 0.1], [0.2, 1.0]])])
+        with pytest.raises(ValueError, match="not symmetric"):
+            OutputData(np.zeros((2, 2)), cov=cov)

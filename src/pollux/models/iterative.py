@@ -35,7 +35,6 @@ from ..data.data import warn_if_unprocessed
 from ..exceptions import PolluxLinearizationWarning
 from ._likelihood import (
     apply_precision,
-    has_data,
     neg_log_likelihood,
     weight_operator,
 )
@@ -536,7 +535,6 @@ def _solve_latents_least_squares(
     AtWA = jnp.zeros((n_data, latent_size, latent_size))
     AtWy = jnp.zeros((n_data, latent_size))
     # Objects with any unmasked data in any output
-    constrained = jnp.zeros(n_data, dtype=bool)
 
     for output_name, (c, jvp, vjpT) in linearized.items():
         output_data = data[output_name]
@@ -544,7 +542,6 @@ def _solve_latents_least_squares(
         # Cholesky solves (never formed). Masked objects get zero weight, so they
         # contribute nothing to either side.
         op = weight_operator(model, data, output_name, current_params)
-        constrained = constrained | has_data(op, n_data)
 
         # J^T W (y - c), one VJP
         AtWy = AtWy + vjpT(apply_precision(op, output_data.data - c))[0]
@@ -592,23 +589,26 @@ def _solve_latents_least_squares(
     if not jnp.allclose(prior_rhs, 0.0):
         AtWy = AtWy + prior_rhs
 
-    # An object masked in every output has no data term, and under a flat prior no
-    # prior term either: its system is all zeros. Solving it would give nan or inf
-    # latents, which then poison the output solves through their design matrices (a
-    # zero weight times nan is still nan). Nothing constrains such an object, so its
-    # latents are left where they are, by turning its system into z = z_current.
-    if jnp.all(reg_matrix == 0) and not jnp.all(constrained):
-        current = current_params.get("latents")
-        if current is None:
-            current = jnp.zeros((n_data, latent_size))
-        free = ~constrained
-        AtWA = jnp.where(free[:, None, None], jnp.eye(latent_size), AtWA)
-        AtWy = jnp.where(free[:, None], current, AtWy)
-
     if term.bounded:
         lower = jnp.broadcast_to(jnp.asarray(term.lower, float), (latent_size,))
         upper = jnp.broadcast_to(jnp.asarray(term.upper, float), (latent_size,))
         return box_constrained_normal_equations(AtWA, AtWy, lower, upper)
+
+    if jnp.all(reg_matrix == 0):
+        # Under a flat prior nothing guarantees a full-rank system: an object masked
+        # in every output has AtWA = 0, and one with only some outputs (or a rank-
+        # deficient design) is singular in the directions its data cannot see. A
+        # plain solve gives nan or inf there, which then poisons the output solves
+        # through their design matrices (a zero weight times nan is still nan). So
+        # step from the current latents with the pseudo-inverse: directions the data
+        # constrain are solved exactly, the rest stay where they are.
+        current = current_params.get("latents")
+        if current is None:
+            current = jnp.zeros((n_data, latent_size))
+        current = jnp.broadcast_to(current, (n_data, latent_size))
+        rhs = AtWy - jnp.einsum("nij,nj->ni", AtWA, current)
+        step = jnp.einsum("nij,nj->ni", jnp.linalg.pinv(AtWA), rhs)
+        return current + step
 
     # Solve for each data point: z[i] = solve(AtWA[i], AtWy[i])
     result: jax.Array = jax.vmap(jnp.linalg.solve)(AtWA, AtWy)

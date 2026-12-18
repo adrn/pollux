@@ -182,7 +182,9 @@ class OutputData(eqx.Module):
             if cov is not None:
                 if check_symmetric:
                     _check_symmetric(matrix)
-                tril = jnp.linalg.cholesky(matrix)
+                # Without the check, the docs promise the lower triangle is used as
+                # given; JAX would otherwise average it with the upper triangle
+                tril = jnp.linalg.cholesky(matrix, symmetrize_input=check_symmetric)
                 _check_factorized(tril, "cov")
             else:
                 tril = matrix
@@ -383,6 +385,10 @@ def _keep_axis(key: Any) -> Any:
     """An integer index as a length-1 slice; anything else unchanged."""
     if not _is_integer_scalar(key):
         return key
+    if isinstance(key, jax.Array):
+        # A JAX scalar may be traced (indexing inside jit or vmap), so it cannot be
+        # turned into a Python int; a length-1 index array keeps the axis just the same
+        return jnp.reshape(key, (1,))
     idx = int(key)
     return slice(idx, idx + 1 or None)
 
@@ -446,10 +452,13 @@ def _check_cov_shape(matrix: jax.Array, n_obj: int, size: int, name: str) -> Non
 def _check_symmetric(cov: jax.Array) -> None:
     if not _is_concrete(cov):
         return
-    scale = jnp.max(jnp.abs(cov))
-    asym = jnp.max(jnp.abs(cov - jnp.swapaxes(cov, -1, -2)))
+    # Per object: one large covariance must not hide an asymmetric small one
+    scale = jnp.max(jnp.abs(cov), axis=(-2, -1))
+    asym_per_obj = jnp.max(jnp.abs(cov - jnp.swapaxes(cov, -1, -2)), axis=(-2, -1))
     tol = 1e3 * jnp.finfo(cov.dtype).eps * scale
-    if asym > tol:
+    bad = asym_per_obj > tol
+    if jnp.any(bad):
+        asym = jnp.max(jnp.where(bad, asym_per_obj, 0.0))
         msg = (
             f"cov is not symmetric (largest |cov - cov^T| = {float(asym):.3g}). "
             "Symmetrize it first, or pass check_symmetric=False to factor its lower "

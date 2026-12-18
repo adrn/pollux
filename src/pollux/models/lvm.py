@@ -27,7 +27,6 @@ from ._likelihood import (
     WeightOperator,
     check_error_model,
     chi2,
-    has_data,
     weight_operator,
 )
 from .iterative import _participating_outputs, optimize_iterative
@@ -752,18 +751,18 @@ class LVM(eqx.Module):
                 return 0.5 * total - jnp.sum(prior.log_prob(z))
             return jnp.array(0.5 * total)
 
-        cov = jnp.linalg.pinv(
-            jax.vmap(jax.hessian(neg_log_post))(latents, observed, weights)
-        )
-        if not use_prior:
-            # An object masked in every output has a zero Hessian under a flat prior,
-            # and the pseudo-inverse of zero is zero -- which would read as a perfectly
-            # measured latent when nothing constrains it at all
-            n_obj = len(latents)
-            constrained = jnp.zeros(n_obj, dtype=bool)
-            for name in active:
-                constrained = constrained | has_data(weights[name], n_obj)
-            cov = jnp.where(constrained[:, None, None], cov, jnp.nan)
+        hess = jax.vmap(jax.hessian(neg_log_post))(latents, observed, weights)
+        cov = jnp.linalg.pinv(hess)
+        # A singular Hessian -- an object masked in every output, or one whose data
+        # cannot see some latent direction, under a flat prior -- has no inverse.
+        # The pseudo-inverse reports zero variance along the unseen directions,
+        # which would read as perfectly measured when nothing constrains them. Such
+        # objects get nan, for the full covariance and the standard deviations alike.
+        # (The threshold matches the one pinv uses to drop singular values.)
+        eig = jnp.abs(jnp.linalg.eigvalsh(hess))
+        rtol = 10 * hess.shape[-1] * jnp.finfo(hess.dtype).eps
+        singular = jnp.min(eig, axis=-1) <= rtol * jnp.max(eig, axis=-1)
+        cov = jnp.where(singular[:, None, None], jnp.nan, cov)
         if covariance:
             return cov
 
