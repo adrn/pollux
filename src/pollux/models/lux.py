@@ -58,6 +58,16 @@ class Lux(LVM):
         sequence of them, or a mapping from output name to the scale of the
         ``HalfNormal`` prior on the scatter. That scale depends on how the output was
         preprocessed, so pass a mapping when the default of 1.0 is a poor match.
+    covariance_outputs
+        Which outputs will be fitted to data carrying a full covariance per object
+        (``cov`` / ``cov_tril`` on their :class:`~pollux.data.OutputData`) rather than
+        per-element errors. Their intrinsic scatter, if selected, is then a
+        :class:`~pollux.models.transforms.CovScatterTransform` added to each
+        covariance instead of a :class:`~pollux.models.transforms.ScatterTransform`.
+        The model is built before it sees any data, so this has to be said here;
+        fitting covariance data to an output not listed raises an error that points
+        back to this option. Takes an output name, a sequence of them, or ``True``
+        for all.
 
     Examples
     --------
@@ -90,6 +100,15 @@ class Lux(LVM):
     >>> float(model.outputs["flux"].err_transform.priors["s"].scale)
     5.0
 
+    For fluxes whose errors are correlated, with a covariance per star, the scatter is
+    added to each covariance instead:
+
+    >>> model = plx.Lux(
+    ...     latent_size=16, label_size=6, flux_size=55, covariance_outputs="flux"
+    ... )
+    >>> type(model.outputs["flux"].err_transform).__name__
+    'CovScatterTransform'
+
     A Lux model is an :class:`~pollux.models.LVM`, so it is fitted and used the same way:
 
     >>> isinstance(model, plx.LVM)
@@ -105,6 +124,7 @@ class Lux(LVM):
         label_size: int,
         flux_size: int,
         intrinsic_scatter: bool | Sequence[str] | Mapping[str, float] | None = None,
+        covariance_outputs: bool | Sequence[str] | None = None,
     ) -> None:
         super().__init__(latent_size=latent_size)
 
@@ -115,13 +135,16 @@ class Lux(LVM):
 
         sizes = {self._LABEL_NAME: label_size, self._FLUX_NAME: flux_size}
         scatter_scales = select_outputs(intrinsic_scatter, sizes, "intrinsic_scatter")
+        with_cov = select_outputs(covariance_outputs, sizes, "covariance_outputs")
 
         for name, size in sizes.items():
             self.register_output(
                 name,
                 LinearTransform(output_size=size),
                 err_transform=(
-                    scatter_at_scale(size, scatter_scales[name])
+                    scatter_at_scale(
+                        size, scatter_scales[name], covariance=name in with_cov
+                    )
                     if name in scatter_scales
                     else None
                 ),

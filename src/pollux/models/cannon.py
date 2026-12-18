@@ -27,6 +27,7 @@ import numpyro.distributions as dist
 
 from .lvm import LVM, select_outputs
 from .transforms import (
+    CovScatterTransform,
     LinearTransform,
     NoOpTransform,
     PolyFeatureTransform,
@@ -81,6 +82,16 @@ class Cannon(LVM):
         face value. Pass ``True`` for both, ``False`` for neither, an output name or
         sequence of them, or a mapping from output name to the scale of the
         ``HalfNormal`` prior on the scatter.
+    covariance_outputs
+        Which outputs will be fitted to data carrying a full covariance per object
+        (``cov`` / ``cov_tril`` on their :class:`~pollux.data.OutputData`) rather than
+        per-element errors. Their intrinsic scatter, if selected, is then a
+        :class:`~pollux.models.transforms.CovScatterTransform` added to each
+        covariance instead of a :class:`~pollux.models.transforms.ScatterTransform`.
+        The model is built before it sees any data, so this has to be said here;
+        fitting covariance data to an output not listed raises an error that points
+        back to this option. Takes an output name, a sequence of them, or ``True``
+        for all.
     coeff_prior
         Prior on the polynomial coefficients. Regularization enters here: a narrower
         prior shrinks the coefficients harder, and
@@ -167,6 +178,7 @@ class Cannon(LVM):
         output_name: str = "flux",
         intrinsic_scatter: bool | Sequence[str] | Mapping[str, float] | None = None,
         coeff_prior: dist.Distribution | None = None,
+        covariance_outputs: bool | Sequence[str] | None = None,
     ) -> None:
         super().__init__(latent_size=label_size)
         self.poly_degree = poly_degree
@@ -180,10 +192,17 @@ class Cannon(LVM):
         scatter_scales = select_outputs(
             intrinsic_scatter, [label_name, output_name], "intrinsic_scatter"
         )
+        with_cov = select_outputs(
+            covariance_outputs, [label_name, output_name], "covariance_outputs"
+        )
 
-        def scatter_for(name: str, size: int) -> ScatterTransform | None:
+        def scatter_for(
+            name: str, size: int
+        ) -> ScatterTransform | CovScatterTransform | None:
             return (
-                scatter_at_scale(size, scatter_scales[name])
+                scatter_at_scale(
+                    size, scatter_scales[name], covariance=name in with_cov
+                )
                 if name in scatter_scales
                 else None
             )

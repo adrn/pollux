@@ -56,6 +56,7 @@ The best way to get started with `pollux` is to work through the tutorials:
 :caption: Technical Notes
 
 linear-solves.md
+correlated-errors.md
 ```
 
 ```{toctree}

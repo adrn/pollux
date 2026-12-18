@@ -23,7 +23,13 @@ from ..typing import (
     PackedParamsT,
     UnpackedParamsT,
 )
-from .iterative import _inverse_variance, _participating_outputs, optimize_iterative
+from ._likelihood import (
+    WeightOperator,
+    check_error_model,
+    chi2,
+    weight_operator,
+)
+from .iterative import _participating_outputs, optimize_iterative
 from .transforms import AbstractSingleTransform, NoOpTransform, TransformSequence
 
 if TYPE_CHECKING:
@@ -551,19 +557,34 @@ class LVM(eqx.Module):
         outputs = self.predict_outputs(nested_pars, latents, names=output_names)
         for output_name in output_names:
             pred = outputs[output_name]
+            output_data = data[output_name]
+            err_transform = self.outputs[output_name].err_transform
+            check_error_model(self, data, output_name)
 
-            # TODO NOTE: failure mode where .err is None and the err_transform doesn't
-            # add a modeled intrinsic scatter. Detect this and raise an error?
-            # TODO: This interface could be made more general to support, e.g.,
-            # covariance matrices
-            err = self.outputs[output_name].err_transform.apply(
-                data[output_name].err, **err_pars[output_name]
-            )
-            numpyro.sample(
-                f"obs:{output_name}",
-                dist.Normal(pred, err),
-                obs=data[output_name].data,
-            )
+            if output_data.is_mvn:
+                # A full covariance per object: batch (N,), event (D,). The
+                # err_transform maps the stored Cholesky factors to the ones the model
+                # uses; with no error parameters it hands them back untouched, so a
+                # fixed covariance is never refactorized.
+                tril = err_transform.apply(
+                    output_data.cov_tril, **err_pars[output_name]
+                )
+                obs_dist = dist.MultivariateNormal(pred, scale_tril=tril)
+                if output_data.mask is not None:
+                    obs_dist = obs_dist.mask(output_data.mask)
+            else:
+                # TODO NOTE: failure mode where .err is None and the err_transform
+                # doesn't add a modeled intrinsic scatter. Detect this and raise?
+                err = err_transform.apply(output_data.err, **err_pars[output_name])
+                obs_dist = dist.Normal(pred, err)
+                if output_data.mask is not None:
+                    mask = output_data.mask
+                    obs_dist = obs_dist.mask(mask[:, None] if mask.ndim == 1 else mask)
+
+            # Masked objects carry placeholder data and covariances (see OutputData),
+            # so their log-probability is finite and the mask's `where` drops it
+            # without a nan reaching any gradient.
+            numpyro.sample(f"obs:{output_name}", obs_dist, obs=output_data.data)
 
         for output_name in output_names:
             data_pars[output_name].update(err_pars.get(output_name, {}))
@@ -704,28 +725,44 @@ class LVM(eqx.Module):
             raise ValueError(msg)
 
         observed = {name: data[name].data for name in active}
-        ivars = {name: _inverse_variance(self, data, name, pars) for name in active}
+        weights = {name: weight_operator(self, data, name, pars) for name in active}
 
         prior = self._resolve_latents_prior(latents_prior)
         # An improper uniform is flat, so it adds nothing to the curvature -- and has
         # no log_prob to ask for
-        use_prior = not isinstance(prior, dist.ImproperUniform)
+        # (looking through the expand() wrapper _resolve_latents_prior puts on it)
+        base = prior
+        while isinstance(base, dist.ExpandedDistribution | dist.Independent):
+            base = base.base_dist
+        use_prior = not isinstance(base, dist.ImproperUniform)
 
         def neg_log_post(
-            z: jax.Array, obs: dict[str, jax.Array], ivar: dict[str, jax.Array]
+            z: jax.Array,
+            obs: dict[str, jax.Array],
+            weight: dict[str, WeightOperator],
         ) -> jax.Array:
+            # One object: rᵀ Σ⁻¹ r per output, by whitening for a full covariance.
+            # A masked object's term is zero, so it adds no curvature.
             pred = self.predict_outputs(pars, latents=z[None], names=active)
-            chi2 = sum(
-                jnp.sum((obs[name] - pred[name][0]) ** 2 * ivar[name])
-                for name in active
+            total = sum(
+                chi2(weight[name], obs[name] - pred[name][0]) for name in active
             )
             if use_prior:
-                return 0.5 * chi2 - jnp.sum(prior.log_prob(z))
-            return jnp.array(0.5 * chi2)
+                return 0.5 * total - jnp.sum(prior.log_prob(z))
+            return jnp.array(0.5 * total)
 
-        cov = jnp.linalg.pinv(
-            jax.vmap(jax.hessian(neg_log_post))(latents, observed, ivars)
-        )
+        hess = jax.vmap(jax.hessian(neg_log_post))(latents, observed, weights)
+        cov = jnp.linalg.pinv(hess)
+        # A singular Hessian -- an object masked in every output, or one whose data
+        # cannot see some latent direction, under a flat prior -- has no inverse.
+        # The pseudo-inverse reports zero variance along the unseen directions,
+        # which would read as perfectly measured when nothing constrains them. Such
+        # objects get nan, for the full covariance and the standard deviations alike.
+        # (The threshold matches the one pinv uses to drop singular values.)
+        eig = jnp.abs(jnp.linalg.eigvalsh(hess))
+        rtol = 10 * hess.shape[-1] * jnp.finfo(hess.dtype).eps
+        singular = jnp.min(eig, axis=-1) <= rtol * jnp.max(eig, axis=-1)
+        cov = jnp.where(singular[:, None, None], jnp.nan, cov)
         if covariance:
             return cov
 

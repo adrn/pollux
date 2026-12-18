@@ -6,6 +6,10 @@ __all__ = [
     "AbstractTransform",
     "AffineTransform",
     "ConcatenateTransform",
+    "CovLowRankScatterTransform",
+    "CovNoOpTransform",
+    "CovScaleTransform",
+    "CovScatterTransform",
     "EquinoxNNTransform",
     "FunctionTransform",
     "LinearTransform",
@@ -24,7 +28,7 @@ import inspect
 from collections.abc import Callable, Iterator
 from itertools import accumulate, combinations_with_replacement
 from math import comb
-from typing import Any
+from typing import Any, ClassVar, Literal
 
 import equinox as eqx
 import jax
@@ -143,6 +147,12 @@ class AbstractTransform(eqx.Module):
     """
 
     output_size: int
+
+    #: What an error transform acts on. ``"err"``: per-element standard deviations,
+    #: shape ``(N, D)``, for outputs whose data carry ``err``. ``"cov"``: lower
+    #: Cholesky factors of per-object covariances, shape ``(N, D, D)``, for outputs
+    #: whose data carry ``cov`` / ``cov_tril``. Irrelevant for data transforms.
+    acts_on: ClassVar[Literal["err", "cov"]] = "err"
 
     @abc.abstractmethod
     def apply(self, latents: BatchedLatentsT, **pars: Any) -> BatchedOutputT:
@@ -983,18 +993,185 @@ class ScatterTransform(AbstractSingleTransform):
     shapes: ParamShapesT = ImmutableMap({"s": ("output_size",)})
 
 
-def scatter_at_scale(output_size: int, scale: float | None) -> ScatterTransform:
-    """A :class:`ScatterTransform` with its ``HalfNormal`` prior at ``scale``.
+def scatter_at_scale(
+    output_size: int, scale: float | None, covariance: bool = False
+) -> "ScatterTransform | CovScatterTransform":
+    """A scatter transform with its ``HalfNormal`` prior at ``scale``.
 
     ``scale=None`` keeps the transform's own default prior, so that default is
     written down in exactly one place. Architectures use this to turn a
     per-output scatter selector into transforms.
+
+    With ``covariance=True`` this builds a :class:`CovScatterTransform`, the version
+    for an output whose data carry a full covariance per object, instead of a
+    :class:`ScatterTransform`.
     """
+    cls = CovScatterTransform if covariance else ScatterTransform
     if scale is None:
-        return ScatterTransform(output_size=output_size)
-    return ScatterTransform(
-        output_size=output_size, priors={"s": dist.HalfNormal(scale)}
+        return cls(output_size=output_size)
+    return cls(output_size=output_size, priors={"s": dist.HalfNormal(scale)})
+
+
+# ---- Error transforms acting on per-object covariances
+#
+# Each of these is written for one object: it takes the lower Cholesky factor of that
+# object's reported covariance, (D, D), and returns the lower Cholesky factor of the
+# covariance the model uses. AbstractSingleTransform vmaps them over the objects.
+
+
+def _cov_noop_transform(cov_tril: jax.Array) -> jax.Array:
+    """Use the reported covariance as it is."""
+    return cov_tril
+
+
+class CovNoOpTransform(AbstractSingleTransform):
+    """Use the reported per-object covariances as they are.
+
+    The error transform for an output with a full covariance and no error model to fit.
+    The Cholesky factor computed when the data were built is reused untouched, so a
+    fixed covariance is never refactorized.
+
+    A plain :class:`NoOpTransform` -- what :meth:`~pollux.models.LVM.register_output`
+    uses when given no error transform -- behaves identically on covariances, so it is
+    accepted on such an output too.
+    """
+
+    acts_on: ClassVar[Literal["err", "cov"]] = "cov"
+    output_size: int = 0
+    transform: TransformFuncT = _cov_noop_transform
+
+
+def _cov_scatter_transform(cov_tril: jax.Array, s: jax.Array) -> jax.Array:
+    """Cholesky factor of ``L L^T + diag(s^2)``."""
+    cov = cov_tril @ cov_tril.T + jnp.diag(s**2)
+    return jnp.linalg.cholesky(cov)
+
+
+class CovScatterTransform(AbstractSingleTransform):
+    """Intrinsic scatter added to the per-object covariances: ``Σ_i + diag(s²)``.
+
+    The covariance analogue of :class:`ScatterTransform`: a fitted per-dimension scatter
+    ``s`` of shape ``(output_size,)``, with a ``HalfNormal`` prior, added in quadrature
+    to the diagonal of every object's covariance. Use it as the ``err_transform`` of an
+    output whose data carry ``cov`` or ``cov_tril``.
+
+    Notes
+    -----
+    Adding to the diagonal changes every ``Σ_i``, so the Cholesky factor has to be
+    recomputed for every object each time the likelihood is evaluated: ``N`` matrix
+    products and ``N`` factorizations of ``D x D`` matrices, ``O(N D³)`` in all. For
+    ``D ≈ 55`` and ``N ≈ 10⁵`` that is comfortably fast on a GPU and slower, but
+    workable, on a CPU. With no fitted error parameters (:class:`CovNoOpTransform`)
+    nothing is refactorized.
+
+    Examples
+    --------
+    >>> import numpyro.distributions as dist
+    >>> from pollux.models.transforms import CovScatterTransform
+    >>> trans = CovScatterTransform(output_size=55)
+    >>> wider = CovScatterTransform(output_size=55, priors={"s": dist.HalfNormal(5.0)})
+    """
+
+    acts_on: ClassVar[Literal["err", "cov"]] = "cov"
+    transform: TransformFuncT = _cov_scatter_transform
+    priors: ParamPriorsT = eqx.field(
+        default=ImmutableMap({"s": dist.HalfNormal(1.0)}),
+        converter=ImmutableMap,
     )
+    shapes: ParamShapesT = ImmutableMap({"s": ("output_size",)})
+
+
+def _cov_scale_transform(cov_tril: jax.Array, f: jax.Array) -> jax.Array:
+    """Cholesky factor of ``f^2 L L^T``, which is ``f L``."""
+    return f * cov_tril
+
+
+class CovScaleTransform(AbstractSingleTransform):
+    """Inflate (or deflate) the per-object covariances by a fitted factor: ``f² Σ_i``.
+
+    One scalar ``f > 0`` for the whole output, with a ``LogNormal(0, 1)`` prior by
+    default. Scaling a Cholesky factor by a positive number keeps it a Cholesky factor,
+    so this needs no refactorization and costs next to nothing. Chain it with
+    :class:`CovScatterTransform` in a :class:`TransformSequence` for both.
+
+    Examples
+    --------
+    >>> from pollux.models.transforms import CovScaleTransform
+    >>> trans = CovScaleTransform()
+    """
+
+    acts_on: ClassVar[Literal["err", "cov"]] = "cov"
+    output_size: int = 0
+    transform: TransformFuncT = _cov_scale_transform
+    priors: ParamPriorsT = eqx.field(
+        default=ImmutableMap({"f": dist.LogNormal(0.0, 1.0)}),
+        converter=ImmutableMap,
+    )
+    shapes: ParamShapesT = ImmutableMap({"f": ()})
+
+
+def _cov_low_rank_scatter_transform(
+    cov_tril: jax.Array, s: jax.Array, C: jax.Array
+) -> jax.Array:
+    """Cholesky factor of ``L L^T + diag(s^2) + C C^T``."""
+    cov = cov_tril @ cov_tril.T + jnp.diag(s**2) + C @ C.T
+    return jnp.linalg.cholesky(cov)
+
+
+class CovLowRankScatterTransform(AbstractSingleTransform):
+    """Per-object covariances plus a learned low-rank-plus-diagonal term.
+
+    ``Σ_i + diag(s²) + C Cᵀ``, with ``s`` of shape ``(output_size,)`` and ``C`` of
+    shape ``(output_size, rank)``, shared by every object. The ``C Cᵀ`` term models a
+    correlated systematic common to all objects that the reported covariances miss.
+    ``C`` is only identified up to an orthogonal rotation of its columns, which leaves
+    ``C Cᵀ`` -- the only thing that enters the likelihood -- unchanged.
+
+    Like :class:`CovScatterTransform`, this refactorizes every object's covariance at
+    every evaluation.
+
+    Parameters
+    ----------
+    output_size
+        The dimension ``D`` of the output.
+    rank
+        The number of columns of ``C``.
+
+    Examples
+    --------
+    >>> from pollux.models.transforms import CovLowRankScatterTransform
+    >>> trans = CovLowRankScatterTransform(output_size=55, rank=2)
+    >>> {k: v.batch_shape for k, v in trans.get_expanded_priors(latent_size=4).items()}
+    {'s': (55,), 'C': (55, 2)}
+    """
+
+    acts_on: ClassVar[Literal["err", "cov"]] = "cov"
+    rank: int = 1
+    transform: TransformFuncT = _cov_low_rank_scatter_transform
+    priors: ParamPriorsT = eqx.field(
+        default=ImmutableMap({"s": dist.HalfNormal(1.0), "C": dist.Normal(0.0, 0.1)}),
+        converter=ImmutableMap,
+    )
+    # C's shape depends on the rank, which a named-dimension shape cannot express, so
+    # it is not listed here; get_expanded_priors expands it to (output_size, rank)
+    # itself. Listing it would have the base class expand C's prior to the wrong shape
+    # first, which fails outright for a prior with an event shape of its own.
+    shapes: ParamShapesT = ImmutableMap({"s": ("output_size",)})
+
+    def get_expanded_priors(
+        self, latent_size: int, data_size: int | None = None
+    ) -> ParamPriorsT:
+        """Expanded priors, with ``C`` given its ``(output_size, rank)`` shape.
+
+        A prior on ``C`` may be elementwise or carry an event shape, e.g. a
+        ``MultivariateNormal`` of event shape ``(rank,)`` correlating each row.
+        """
+        expanded = dict(super().get_expanded_priors(latent_size, data_size))
+        if "C" in self.priors:
+            expanded["C"] = _expand_prior(
+                self.priors["C"], (self.output_size, self.rank)
+            )
+        return ImmutableMap(**expanded)
 
 
 # ----
