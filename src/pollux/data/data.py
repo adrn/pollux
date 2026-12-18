@@ -302,9 +302,39 @@ class OutputData(eqx.Module):
         OutputData
             A new OutputData instance with the sliced data
         """
-        if isinstance(key, int):
-            # Keep the object axis, which every array here is indexed along
-            key = slice(key, key + 1 or None)
+        # A tuple selects objects and then dimensions. Only the object part applies to
+        # a per-object mask; for a covariance, selecting dimensions means taking the
+        # marginal covariance of those dimensions and refactoring it.
+        obj_key = key[0] if isinstance(key, tuple) else key
+        dim_key = key[1:] if isinstance(key, tuple) else ()
+        if len(dim_key) > 1:
+            msg = f"Expected at most two indices (objects, dimensions), got {key!r}"
+            raise IndexError(msg)
+        # A single integer (Python, numpy or JAX) becomes a length-1 slice, so neither
+        # the object axis nor the dimension axis is dropped
+        obj_key = _keep_axis(obj_key)
+        dim_key = tuple(_keep_axis(k) for k in dim_key)
+        key = (obj_key, *dim_key) if dim_key else obj_key
+
+        mask = None
+        if self.mask is not None:
+            mask = self.mask[obj_key] if self.mask.ndim == 1 else self.mask[key]
+
+        if self.cov_tril is not None:
+            cov_kw: dict[str, Any] = {"cov_tril": self.cov_tril[obj_key]}
+            if dim_key:
+                cov = self.cov_tril[obj_key] @ jnp.swapaxes(
+                    self.cov_tril[obj_key], -1, -2
+                )
+                cols = dim_key[0]
+                cov_kw = {"cov": cov[:, cols, :][:, :, cols], "check_symmetric": False}
+            return OutputData(
+                data=self.data[key],
+                preprocessor=self.preprocessor,
+                processed=self.processed,
+                mask=mask,
+                **cov_kw,
+            )
 
         if self.err.shape != self.data.shape:
             err = jnp.broadcast_to(self.err, self.data.shape)
@@ -312,12 +342,32 @@ class OutputData(eqx.Module):
             err = self.err
         return OutputData(
             data=self.data[key],
-            err=None if self.is_mvn else err[key],
+            err=err[key],
             preprocessor=self.preprocessor,
             processed=self.processed,
-            cov_tril=None if self.cov_tril is None else self.cov_tril[key],
-            mask=None if self.mask is None else self.mask[key],
+            mask=mask,
         )
+
+
+def _is_integer_scalar(key: Any) -> bool:
+    """Whether an index is a single integer: a Python, numpy or 0-d JAX one."""
+    if isinstance(key, bool):
+        return False
+    if isinstance(key, int):
+        return True
+    return (
+        hasattr(key, "dtype")
+        and jnp.ndim(key) == 0
+        and jnp.issubdtype(key.dtype, jnp.integer)
+    )
+
+
+def _keep_axis(key: Any) -> Any:
+    """An integer index as a length-1 slice; anything else unchanged."""
+    if not _is_integer_scalar(key):
+        return key
+    idx = int(key)
+    return slice(idx, idx + 1 or None)
 
 
 def _is_concrete(x: jax.Array) -> bool:

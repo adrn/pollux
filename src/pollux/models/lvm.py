@@ -23,7 +23,13 @@ from ..typing import (
     PackedParamsT,
     UnpackedParamsT,
 )
-from ._likelihood import WeightOperator, check_error_model, chi2, weight_operator
+from ._likelihood import (
+    WeightOperator,
+    check_error_model,
+    chi2,
+    has_data,
+    weight_operator,
+)
 from .iterative import _participating_outputs, optimize_iterative
 from .transforms import AbstractSingleTransform, NoOpTransform, TransformSequence
 
@@ -725,7 +731,11 @@ class LVM(eqx.Module):
         prior = self._resolve_latents_prior(latents_prior)
         # An improper uniform is flat, so it adds nothing to the curvature -- and has
         # no log_prob to ask for
-        use_prior = not isinstance(prior, dist.ImproperUniform)
+        # (looking through the expand() wrapper _resolve_latents_prior puts on it)
+        base = prior
+        while isinstance(base, dist.ExpandedDistribution | dist.Independent):
+            base = base.base_dist
+        use_prior = not isinstance(base, dist.ImproperUniform)
 
         def neg_log_post(
             z: jax.Array,
@@ -745,6 +755,15 @@ class LVM(eqx.Module):
         cov = jnp.linalg.pinv(
             jax.vmap(jax.hessian(neg_log_post))(latents, observed, weights)
         )
+        if not use_prior:
+            # An object masked in every output has a zero Hessian under a flat prior,
+            # and the pseudo-inverse of zero is zero -- which would read as a perfectly
+            # measured latent when nothing constrains it at all
+            n_obj = len(latents)
+            constrained = jnp.zeros(n_obj, dtype=bool)
+            for name in active:
+                constrained = constrained | has_data(weights[name], n_obj)
+            cov = jnp.where(constrained[:, None, None], cov, jnp.nan)
         if covariance:
             return cov
 

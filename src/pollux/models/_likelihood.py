@@ -159,7 +159,14 @@ def weight_operator(
     except RuntimeError:
         err = output_data.err
 
-    ivar = jnp.ones_like(output_data.data) if jnp.all(err <= 0) else 1.0 / err**2
+    # "No errors given" is judged on the unmasked elements only: masked rows carry a
+    # placeholder error of 1, which would otherwise hide an all-zero err column
+    given = (
+        err
+        if output_data.mask is None
+        else jnp.where(_elementwise_mask(output_data.mask), err, 0.0)
+    )
+    ivar = jnp.ones_like(output_data.data) if jnp.all(given <= 0) else 1.0 / err**2
 
     if output_data.mask is not None:
         ivar = jnp.where(_elementwise_mask(output_data.mask), ivar, 0.0)
@@ -169,6 +176,13 @@ def weight_operator(
 def _elementwise_mask(mask: jax.Array) -> jax.Array:
     """A per-object ``(N,)`` mask as a column, so it broadcasts against ``(N, D)``."""
     return mask[..., None] if mask.ndim == 1 else mask
+
+
+def has_data(op: WeightOperator, n_obj: int) -> jax.Array:
+    """Boolean ``(N,)``: whether each object has any unmasked data in this output."""
+    if op.mask is None:
+        return jnp.ones(n_obj, dtype=bool)
+    return op.mask if op.mask.ndim == 1 else jnp.any(op.mask, axis=-1)
 
 
 def apply_precision(op: WeightOperator, x: jax.Array) -> jax.Array:

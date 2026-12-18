@@ -909,3 +909,70 @@ class TestCovarianceFromCorrelations:
     def test_wrong_length(self):
         with pytest.raises(ValueError, match="need 6 packed"):
             covariance_from_correlations(jnp.ones(4), jnp.ones(5))
+
+
+class TestEdgeCases:
+    def test_all_zero_err_with_mask_falls_back_to_unit_weights(self):
+        """Masked rows' placeholder errors must not hide that no errors were given."""
+        y = np.arange(12.0).reshape(4, 3)
+        mask = np.array([True, False, True, True])
+        model = plx.LVM(latent_size=2)
+        model.register_output("y", LinearTransform(output_size=3))
+        data = PolluxData(y=OutputData(y, err=np.zeros_like(y), mask=mask))
+        op = weight_operator(model, data, "y", {})
+        expected = np.where(mask[:, None], 1.0, 0.0) * np.ones_like(y)
+        np.testing.assert_array_equal(op.ivar, expected)
+
+    @pytest.mark.parametrize("key", [np.int64(2), jnp.array(2), 2, np.int32(-1)])
+    def test_integer_scalar_keys(self, key):
+        rng = np.random.default_rng(0)
+        cov = correlated_covs(rng, 5, 3)
+        xp = OutputData(rng.normal(size=(5, 3)), cov=cov, mask=np.arange(5) != 1)
+        sub = xp[key]
+        i = int(key)
+        assert sub.data.shape == (1, 3)
+        assert sub.cov_tril.shape == (1, 3, 3)
+        np.testing.assert_allclose(sub.cov_tril[0], xp.cov_tril[i])
+        np.testing.assert_array_equal(sub.mask, xp.mask[i : i + 1 or None])
+
+    def test_column_slice_with_object_mask(self):
+        rng = np.random.default_rng(0)
+        mask = np.arange(6) % 2 == 0
+        diag = OutputData(rng.normal(size=(6, 4)), err=np.ones((6, 4)), mask=mask)
+        sub = diag[:, :2]
+        assert sub.data.shape == (6, 2)
+        np.testing.assert_array_equal(sub.mask, mask)
+
+        # For a covariance, selecting dimensions is marginalizing
+        cov = correlated_covs(rng, 6, 4)
+        xp = OutputData(rng.normal(size=(6, 4)), cov=cov, mask=mask)
+        cols = np.array([3, 1])
+        sub = xp[1:5, cols]
+        np.testing.assert_array_equal(sub.mask, mask[1:5])
+        for j, i in enumerate(range(1, 5)):
+            if mask[i]:
+                np.testing.assert_allclose(
+                    sub.cov[j], cov[i][np.ix_(cols, cols)], rtol=1e-10
+                )
+
+    def test_fully_masked_object_has_no_latent_uncertainty(self):
+        """Under a flat prior, an object with no data at all is unconstrained."""
+        rng = np.random.default_rng(0)
+        cov = correlated_covs(rng, 5, 3)
+        mask = np.array([True, True, False, True, True])
+        model = plx.LVM(latent_size=2)
+        model.register_output("xp", LinearTransform(output_size=3))
+        data = PolluxData(xp=OutputData(rng.normal(size=(5, 3)), cov=cov, mask=mask))
+        params = {
+            "latents": jnp.zeros((5, 2)),
+            "xp": {"data": {"A": jnp.asarray(rng.normal(size=(3, 2)))}, "err": {}},
+        }
+        for covariance in (False, True):
+            unc = model.latent_uncertainties(
+                data, params, latents_prior=False, covariance=covariance
+            )
+            assert jnp.all(jnp.isnan(unc[2]))
+            assert jnp.all(jnp.isfinite(unc[mask]))
+        # With a prior there is still a width to report: the prior's
+        unc = model.latent_uncertainties(data, params)
+        np.testing.assert_allclose(unc[2], 1.0)
