@@ -976,3 +976,115 @@ class TestEdgeCases:
         # With a prior there is still a width to report: the prior's
         unc = model.latent_uncertainties(data, params)
         np.testing.assert_allclose(unc[2], 1.0)
+
+
+class TestPRReviewFixes:
+    """Regressions for the review of PR #74."""
+
+    def test_fully_masked_object_keeps_latents_under_flat_prior(self):
+        rng = np.random.default_rng(0)
+        N, K, D = 8, 2, 3
+        cov = correlated_covs(rng, N, D)
+        mask = np.arange(N) != 3
+        model = plx.LVM(latent_size=K)
+        model.register_output("xp", LinearTransform(output_size=D))
+        data = PolluxData(xp=OutputData(rng.normal(size=(N, D)), cov=cov, mask=mask))
+        start = jnp.asarray(rng.normal(size=(N, K)))
+        params = {
+            "latents": start,
+            "xp": {"data": {"A": jnp.asarray(rng.normal(size=(D, K)))}, "err": {}},
+        }
+        res = model.optimize_iterative(
+            data,
+            blocks=["latents"],
+            initial_params=params,
+            latents_prior=False,
+            max_cycles=2,
+            progress=False,
+        )
+        z = res.params["latents"]
+        assert jnp.all(jnp.isfinite(z))
+        np.testing.assert_array_equal(z[3], start[3])
+
+    def test_integer_inputs_to_covariance_helpers(self):
+        cov = covariance_from_correlations(jnp.array([1, 2]), jnp.array([0.5]))
+        assert jnp.issubdtype(cov.dtype, jnp.floating)
+        np.testing.assert_allclose(cov, [[1.0, 1.0], [1.0, 4.0]])
+        assert jnp.issubdtype(
+            regularize_covariance(jnp.array([[2, 1], [1, 2]])).dtype, jnp.floating
+        )
+
+    def test_float32_floor_survives_reconstruction(self):
+        rng = np.random.default_rng(0)
+        B = rng.normal(size=(500, 55, 3)).astype(np.float32)
+        singular = jnp.asarray(B @ B.transpose(0, 2, 1))
+        fixed = regularize_covariance(singular)
+        assert fixed.dtype == jnp.float32
+        assert jnp.all(jnp.isfinite(jnp.linalg.cholesky(fixed)))
+
+    def test_integer_covariance_is_promoted(self):
+        cov = np.tile(np.array([[2, 1], [1, 2]]), (3, 1, 1))
+        out = OutputData(np.ones((3, 2)), cov=cov)
+        assert jnp.issubdtype(out.cov_tril.dtype, jnp.floating)
+        np.testing.assert_allclose(out.cov, cov)
+
+    def test_cov_tril_with_upper_entries_rejected(self):
+        upper = np.tile(np.array([[1.0, 0.5], [0.0, 1.0]]), (3, 1, 1))
+        with pytest.raises(ValueError, match="lower-triangular"):
+            OutputData(np.ones((3, 2)), cov_tril=upper)
+
+    def test_broadcast_errors_sanitized_under_element_mask(self):
+        mask = np.ones((4, 3), dtype=bool)
+        mask[:, 1] = False
+        err = np.array([0.1, np.nan, 0.2])  # per dimension, nan where masked
+        out = OutputData(np.ones((4, 3)), err=err, mask=mask)
+        assert out.err.shape == (4, 3)
+        assert jnp.all(jnp.isfinite(out.err))
+
+    def test_paired_index_arrays_select_objects_then_dimensions(self):
+        rng = np.random.default_rng(0)
+        y = rng.normal(size=(5, 4))
+        cov = correlated_covs(rng, 5, 4)
+        objs, cols = np.array([1, 3]), np.array([2, 0])
+        for out in (
+            OutputData(y, cov=cov),
+            OutputData(y, err=np.abs(y) + 0.1),
+        ):
+            sub = out[objs, cols]
+            np.testing.assert_allclose(sub.data, y[np.ix_(objs, cols)])
+            if out.is_mvn:
+                np.testing.assert_allclose(
+                    sub.cov, cov[objs][:, cols][:, :, cols], rtol=1e-10
+                )
+            else:
+                assert sub.err.shape == (2, 2)
+
+    def test_dimension_selection_slices_preprocessor(self):
+        rng = np.random.default_rng(0)
+        y = rng.normal(size=(6, 4)) * [1.0, 10.0, 100.0, 0.1]
+        cols = np.array([3, 1])
+        pre = ShiftScalePreprocessor.from_data(y)
+        for out in (
+            OutputData(y, cov=correlated_covs(rng, 6, 4), preprocessor=pre),
+            OutputData(y, err=np.full_like(y, 0.1), preprocessor=pre),
+        ):
+            sub = out[:, cols]
+            np.testing.assert_allclose(
+                sub.preprocess().data, out.preprocess().data[:, cols], rtol=1e-12
+            )
+        # A scalar (axis=None) preprocessor applies to every dimension
+        scalar = ShiftScalePreprocessor.from_data(y, axis=None)
+        assert scalar.select_dimensions(cols).scale.shape == ()
+
+    def test_low_rank_prior_with_event_shape(self):
+        t = CovLowRankScatterTransform(
+            output_size=5,
+            rank=2,
+            priors={
+                "s": dist.HalfNormal(1.0),
+                "C": dist.MultivariateNormal(jnp.zeros(2), jnp.eye(2)),
+            },
+        )
+        prior = t.get_expanded_priors(latent_size=3)["C"]
+        assert prior.batch_shape == (5,)
+        assert prior.event_shape == (2,)

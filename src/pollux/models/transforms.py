@@ -1152,12 +1152,20 @@ class CovLowRankScatterTransform(AbstractSingleTransform):
         default=ImmutableMap({"s": dist.HalfNormal(1.0), "C": dist.Normal(0.0, 0.1)}),
         converter=ImmutableMap,
     )
-    shapes: ParamShapesT = ImmutableMap({"s": ("output_size",), "C": ("output_size",)})
+    # C's shape depends on the rank, which a named-dimension shape cannot express, so
+    # it is not listed here; get_expanded_priors expands it to (output_size, rank)
+    # itself. Listing it would have the base class expand C's prior to the wrong shape
+    # first, which fails outright for a prior with an event shape of its own.
+    shapes: ParamShapesT = ImmutableMap({"s": ("output_size",)})
 
     def get_expanded_priors(
         self, latent_size: int, data_size: int | None = None
     ) -> ParamPriorsT:
-        """Expanded priors, with ``C`` given its ``(output_size, rank)`` shape."""
+        """Expanded priors, with ``C`` given its ``(output_size, rank)`` shape.
+
+        A prior on ``C`` may be elementwise or carry an event shape, e.g. a
+        ``MultivariateNormal`` of event shape ``(rank,)`` correlating each row.
+        """
         expanded = dict(super().get_expanded_priors(latent_size, data_size))
         if "C" in self.priors:
             expanded["C"] = _expand_prior(

@@ -169,6 +169,9 @@ class OutputData(eqx.Module):
         tril = None
         if has_cov:
             matrix = jnp.asarray(cov if cov is not None else cov_tril)
+            # Integer matrices are promoted before anything else: the symmetry check
+            # and the Cholesky factorization both need a floating dtype
+            matrix = matrix.astype(jnp.result_type(matrix, 1.0))
             _check_cov_shape(
                 matrix, n_obj, size, "cov" if cov is not None else "cov_tril"
             )
@@ -183,13 +186,17 @@ class OutputData(eqx.Module):
                 _check_factorized(tril, "cov")
             else:
                 tril = matrix
+                _check_lower_triangular(tril)
                 _check_factorized(tril, "cov_tril")
 
         if mask_arr is not None:
             row = mask_arr[:, None] if mask_arr.ndim == 1 else mask_arr
             data = jnp.where(row, data, 0.0)
-            if err_arr.ndim == 2 and err_arr.shape[0] == n_obj:
-                err_arr = jnp.where(row, err_arr, 1.0)
+            if err is not None:
+                # Broadcast first: errors given per dimension or per object, e.g. (D,)
+                # or (N, 1), still have to be sanitized element by element under an
+                # (N, D) mask
+                err_arr = jnp.where(row, jnp.broadcast_to(err_arr, data.shape), 1.0)
 
         self.data = data
         self.err = err_arr
@@ -314,23 +321,33 @@ class OutputData(eqx.Module):
         # the object axis nor the dimension axis is dropped
         obj_key = _keep_axis(obj_key)
         dim_key = tuple(_keep_axis(k) for k in dim_key)
-        key = (obj_key, *dim_key) if dim_key else obj_key
+
+        # Objects first, then dimensions, applied one after the other. Two index
+        # arrays are *not* paired element by element as numpy would: that would pick
+        # single elements, which cannot be squared with a covariance per object.
+        def take(arr: jax.Array) -> jax.Array:
+            out = arr[obj_key]
+            return out[:, dim_key[0]] if dim_key else out
 
         mask = None
         if self.mask is not None:
-            mask = self.mask[obj_key] if self.mask.ndim == 1 else self.mask[key]
+            mask = self.mask[obj_key] if self.mask.ndim == 1 else take(self.mask)
+
+        preprocessor = self.preprocessor
+        if dim_key and preprocessor is not None:
+            preprocessor = preprocessor.select_dimensions(dim_key[0])
 
         if self.cov_tril is not None:
-            cov_kw: dict[str, Any] = {"cov_tril": self.cov_tril[obj_key]}
+            tril = self.cov_tril[obj_key]
+            cov_kw: dict[str, Any] = {"cov_tril": tril}
             if dim_key:
-                cov = self.cov_tril[obj_key] @ jnp.swapaxes(
-                    self.cov_tril[obj_key], -1, -2
-                )
+                # The marginal covariance of the selected dimensions, refactored
                 cols = dim_key[0]
+                cov = tril @ jnp.swapaxes(tril, -1, -2)
                 cov_kw = {"cov": cov[:, cols, :][:, :, cols], "check_symmetric": False}
             return OutputData(
-                data=self.data[key],
-                preprocessor=self.preprocessor,
+                data=take(self.data),
+                preprocessor=preprocessor,
                 processed=self.processed,
                 mask=mask,
                 **cov_kw,
@@ -341,9 +358,9 @@ class OutputData(eqx.Module):
         else:
             err = self.err
         return OutputData(
-            data=self.data[key],
-            err=err[key],
-            preprocessor=self.preprocessor,
+            data=take(self.data),
+            err=take(err),
+            preprocessor=preprocessor,
             processed=self.processed,
             mask=mask,
         )
@@ -437,6 +454,26 @@ def _check_symmetric(cov: jax.Array) -> None:
             f"cov is not symmetric (largest |cov - cov^T| = {float(asym):.3g}). "
             "Symmetrize it first, or pass check_symmetric=False to factor its lower "
             "triangle as is."
+        )
+        raise ValueError(msg)
+
+
+def _check_lower_triangular(tril: jax.Array) -> None:
+    """Raise if a Cholesky factor has anything above its diagonal.
+
+    The multivariate normal reads only the lower triangle, so a full matrix passed as
+    ``cov_tril`` -- a covariance by mistake, or an upper factor -- would silently be
+    treated as a different covariance.
+    """
+    if not _is_concrete(tril):
+        return
+    upper = jnp.triu(tril, k=1)
+    if jnp.any(upper != 0):
+        n_bad = int(jnp.sum(jnp.any(upper != 0, axis=(-2, -1))))
+        msg = (
+            f"cov_tril must be lower-triangular, but {n_bad} object(s) have nonzero "
+            "entries above the diagonal. Pass a covariance as cov= instead, or "
+            "transpose an upper Cholesky factor."
         )
         raise ValueError(msg)
 

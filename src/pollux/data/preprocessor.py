@@ -1,4 +1,5 @@
 from abc import abstractmethod
+from typing import Any
 
 import equinox as eqx
 import jax
@@ -45,6 +46,20 @@ class AbstractPreprocessor(eqx.Module):
     @abstractmethod
     def inverse_transform_err(self, X_err: BatchedDataT) -> BatchedDataT:
         """Apply inverse preprocessing transform to the input data uncertainties."""
+
+    def select_dimensions(self, key: Any) -> "AbstractPreprocessor":
+        """The preprocessor for a subset of the data's dimensions (the last axis).
+
+        Used when an :class:`~pollux.data.OutputData` is indexed by dimension, so that
+        the preprocessing parameters stay aligned with the data. Preprocessors whose
+        parameters are not per dimension have to override this to say what selecting
+        dimensions means for them.
+        """
+        msg = (
+            f"{type(self).__name__} does not implement select_dimensions, so data "
+            "carrying it cannot be indexed by dimension."
+        )
+        raise NotImplementedError(msg)
 
     # Covariances. These are not abstract, so that a preprocessor written before
     # covariances existed keeps working on diagonal outputs; it only fails if handed a
@@ -201,6 +216,18 @@ class ShiftScalePreprocessor(AbstractPreprocessor):
     def inverse_transform_err(self, X_err: BatchedDataT) -> BatchedDataT:
         """Apply inverse preprocessing transform to the input data uncertainties."""
         return X_err * self.scale
+
+    def select_dimensions(self, key: Any) -> "ShiftScalePreprocessor":
+        """The preprocessor for a subset of the dimensions.
+
+        Per-dimension ``loc`` and ``scale`` are indexed along their last axis; a
+        scalar one (from ``axis=None``) applies to every dimension and is kept.
+        """
+
+        def pick(x: jax.Array) -> jax.Array:
+            return x if jnp.ndim(x) == 0 else x[..., key]
+
+        return ShiftScalePreprocessor(pick(self.loc), pick(self.scale))
 
     def _scale_column(self) -> jax.Array:
         """The scale as a column, so it multiplies the rows of a ``(D, D)`` matrix."""

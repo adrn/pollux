@@ -33,7 +33,12 @@ from .._priors import prior_term
 from ..data import PolluxData
 from ..data.data import warn_if_unprocessed
 from ..exceptions import PolluxLinearizationWarning
-from ._likelihood import apply_precision, neg_log_likelihood, weight_operator
+from ._likelihood import (
+    apply_precision,
+    has_data,
+    neg_log_likelihood,
+    weight_operator,
+)
 from .transforms import (
     AbstractTransform,
     AffineTransform,
@@ -530,6 +535,8 @@ def _solve_latents_least_squares(
     # Sum the per-output contributions to the normal equations
     AtWA = jnp.zeros((n_data, latent_size, latent_size))
     AtWy = jnp.zeros((n_data, latent_size))
+    # Objects with any unmasked data in any output
+    constrained = jnp.zeros(n_data, dtype=bool)
 
     for output_name, (c, jvp, vjpT) in linearized.items():
         output_data = data[output_name]
@@ -537,6 +544,7 @@ def _solve_latents_least_squares(
         # Cholesky solves (never formed). Masked objects get zero weight, so they
         # contribute nothing to either side.
         op = weight_operator(model, data, output_name, current_params)
+        constrained = constrained | has_data(op, n_data)
 
         # J^T W (y - c), one VJP
         AtWy = AtWy + vjpT(apply_precision(op, output_data.data - c))[0]
@@ -583,6 +591,19 @@ def _solve_latents_least_squares(
     # Add prior mean contribution to RHS if non-zero
     if not jnp.allclose(prior_rhs, 0.0):
         AtWy = AtWy + prior_rhs
+
+    # An object masked in every output has no data term, and under a flat prior no
+    # prior term either: its system is all zeros. Solving it would give nan or inf
+    # latents, which then poison the output solves through their design matrices (a
+    # zero weight times nan is still nan). Nothing constrains such an object, so its
+    # latents are left where they are, by turning its system into z = z_current.
+    if jnp.all(reg_matrix == 0) and not jnp.all(constrained):
+        current = current_params.get("latents")
+        if current is None:
+            current = jnp.zeros((n_data, latent_size))
+        free = ~constrained
+        AtWA = jnp.where(free[:, None, None], jnp.eye(latent_size), AtWA)
+        AtWy = jnp.where(free[:, None], current, AtWy)
 
     if term.bounded:
         lower = jnp.broadcast_to(jnp.asarray(term.lower, float), (latent_size,))

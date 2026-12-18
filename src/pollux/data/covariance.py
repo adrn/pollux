@@ -76,10 +76,14 @@ def covariance_from_correlations(
         )
         raise ValueError(msg)
 
+    # A floating dtype even for integer inputs, which would otherwise truncate every
+    # correlation coefficient to zero
+    dtype = jnp.result_type(err, packed_corr, 1.0)
+    err = err.astype(dtype)
     rows, cols = _packed_indices(size, order)
     batch = jnp.broadcast_shapes(err.shape[:-1], packed_corr.shape[:-1])
-    corr = jnp.broadcast_to(jnp.eye(size, dtype=err.dtype), (*batch, size, size))
-    packed_corr = jnp.broadcast_to(packed_corr, (*batch, n_packed)).astype(err.dtype)
+    corr = jnp.broadcast_to(jnp.eye(size, dtype=dtype), (*batch, size, size))
+    packed_corr = jnp.broadcast_to(packed_corr, (*batch, n_packed)).astype(dtype)
     corr = corr.at[..., rows, cols].set(packed_corr)
     corr = corr.at[..., cols, rows].set(packed_corr)
     return err[..., :, None] * corr * err[..., None, :]
@@ -103,6 +107,9 @@ def regularize_covariance(cov: ArrayLike, rel_floor: float = 1e-10) -> jax.Array
         Covariance matrices, shape ``(..., D, D)``.
     rel_floor
         The smallest eigenvalue allowed, relative to the largest of the same matrix.
+        It is raised, if need be, to ``10 * D * eps`` for the matrices' floating
+        dtype, which is the smallest floor that reliably survives rebuilding the
+        matrix in that precision. Integer inputs are promoted to floating point.
 
     Returns
     -------
@@ -119,8 +126,17 @@ def regularize_covariance(cov: ArrayLike, rel_floor: float = 1e-10) -> jax.Array
     True
     """
     cov = jnp.asarray(cov)
+    cov = cov.astype(jnp.result_type(cov, 1.0))
+    size = cov.shape[-1]
     sym = 0.5 * (cov + jnp.swapaxes(cov, -1, -2))
     eigval, eigvec = jnp.linalg.eigh(sym)
-    floor = rel_floor * jnp.max(eigval, axis=-1, keepdims=True)
+
+    # Rebuilding the matrix from its eigendecomposition makes rounding errors of order
+    # D * eps relative to the largest eigenvalue, so a floor below that -- 1e-10 in
+    # float32, say -- would not survive the reconstruction. The floor is raised to a
+    # safe multiple of that rounding level for the data's precision.
+    min_rel = 10 * size * jnp.finfo(cov.dtype).eps
+    floor = jnp.maximum(rel_floor, min_rel) * jnp.max(eigval, axis=-1, keepdims=True)
     eigval = jnp.maximum(eigval, floor)
-    return (eigvec * eigval[..., None, :]) @ jnp.swapaxes(eigvec, -1, -2)
+    out = (eigvec * eigval[..., None, :]) @ jnp.swapaxes(eigvec, -1, -2)
+    return 0.5 * (out + jnp.swapaxes(out, -1, -2))
